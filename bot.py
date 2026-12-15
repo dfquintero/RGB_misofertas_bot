@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import argparse
+import asyncio
 import json
 import logging
 import os
@@ -296,24 +298,44 @@ def build_embed(game: FreeGame) -> discord.Embed:
 
 
 class FreeGamesBot(discord.Client):
-    def __init__(self, channel_id: int) -> None:
+    def __init__(self, channel_id: int, run_once: bool = False) -> None:
         super().__init__(intents=discord.Intents.default())
         self.channel_id = channel_id
+        self.run_once = run_once
         self.http_session: aiohttp.ClientSession | None = None
+        self._once_task: asyncio.Task[None] | None = None
 
     async def setup_hook(self) -> None:
         self.http_session = aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=20),
             headers={"User-Agent": "RGB-misofertas-bot/1.0"},
         )
-        self.check_free_games.start()
+        if self.run_once:
+            self._once_task = asyncio.create_task(self._run_once_and_close())
+        else:
+            self.check_free_games.start()
 
     async def close(self) -> None:
         if self.check_free_games.is_running():
             self.check_free_games.cancel()
+        if (
+            self._once_task is not None
+            and not self._once_task.done()
+            and self._once_task is not asyncio.current_task()
+        ):
+            self._once_task.cancel()
         if self.http_session and not self.http_session.closed:
             await self.http_session.close()
         await super().close()
+
+    async def _run_once_and_close(self) -> None:
+        try:
+            await self.wait_until_ready()
+            await self.run_check()
+        except Exception as exc:
+            logger.exception("Error inesperado durante la ejecución única: %s", exc)
+        finally:
+            await self.close()
 
     async def on_ready(self) -> None:
         logger.info("Bot conectado como %s (ID: %s)", self.user, self.user.id if self.user else "N/A")
@@ -331,8 +353,7 @@ class FreeGamesBot(discord.Client):
             return None
         return channel
 
-    @tasks.loop(hours=CHECK_INTERVAL_HOURS)
-    async def check_free_games(self) -> None:
+    async def run_check(self) -> None:
         if self.http_session is None:
             return
 
@@ -375,6 +396,10 @@ class FreeGamesBot(discord.Client):
             except discord.DiscordException as exc:
                 logger.error("Error al publicar %s (%s): %s", game.title, game.id, exc)
 
+    @tasks.loop(hours=CHECK_INTERVAL_HOURS)
+    async def check_free_games(self) -> None:
+        await self.run_check()
+
     @check_free_games.before_loop
     async def before_check_free_games(self) -> None:
         await self.wait_until_ready()
@@ -384,18 +409,33 @@ class FreeGamesBot(discord.Client):
         logger.exception("Error inesperado en el loop check_free_games: %s", error)
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Bot de Discord para publicar juegos gratis de Epic Games y Steam."
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Ejecuta una sola revisión y cierra el bot al terminar (ideal para cron / GitHub Actions).",
+    )
+    return parser.parse_args()
+
+
 def main() -> None:
+    args = parse_args()
     load_dotenv()
 
     token = (os.getenv("DISCORD_TOKEN") or "").strip()
     channel_id_raw = (os.getenv("CHANNEL_ID") or "").strip()
 
     if not token:
-        raise SystemExit("Falta la variable DISCORD_TOKEN en el archivo .env")
+        raise SystemExit("Falta la variable DISCORD_TOKEN en el entorno o archivo .env")
     if not channel_id_raw or not channel_id_raw.isdigit():
-        raise SystemExit("Falta o es inválida la variable CHANNEL_ID en el archivo .env (debe ser un ID numérico)")
+        raise SystemExit(
+            "Falta o es inválida la variable CHANNEL_ID en el entorno o archivo .env (debe ser un ID numérico)"
+        )
 
-    bot = FreeGamesBot(channel_id=int(channel_id_raw))
+    bot = FreeGamesBot(channel_id=int(channel_id_raw), run_once=args.once)
     bot.run(token, log_handler=None)
 
 
